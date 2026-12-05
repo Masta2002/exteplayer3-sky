@@ -1,0 +1,49 @@
+name: dash-periods
+
+on:
+  push:
+    branches: [ci/dash-periods]
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        build: [new, base]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Trees
+        run: |
+          git clone --depth 1 -b ci/dash-periods https://github.com/Masta2002/FFmpeg tree
+          git -C tree log --oneline -3
+          if [ "${{ matrix.build }}" = base ]; then
+            git clone --depth 1 -b release/9.0-patched https://github.com/skyjet18/FFmpeg base
+            git -C base log --oneline -1
+          fi
+      - name: Packages
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libxml2-dev libssl-dev pkg-config
+      - name: Build
+        run: |
+          src=tree
+          [ "${{ matrix.build }}" = base ] && src=base
+          cd "$src"
+          ./configure --disable-everything --disable-doc --disable-x86asm --disable-ffplay \
+            --enable-ffmpeg --enable-ffprobe --enable-libxml2 --enable-openssl \
+            --enable-protocol=file,http,https,tcp,tls,crypto,data,pipe \
+            --enable-demuxer=dash,mov,mpegts,aac,webvtt \
+            --enable-parser=h264,hevc,aac \
+            --enable-decoder=h264,hevc,aac \
+            --enable-muxer=null,framecrc \
+            --enable-bsf=h264_mp4toannexb,aac_adtstoasc,null \
+            --enable-filter=null,anull,buffer,buffersink,abuffer,abuffersink,aresample,aformat,format
+          make -j"$(nproc)" ffmpeg 2>&1 | grep -E "warning|error" | grep -i dashdec || true
+          test -x ffmpeg
+          cp ffmpeg ../ffmpeg-bin
+      - name: Tests
+        run: python3 -u tree/ci/dash_periods_test.py ./ffmpeg-bin out ${{ matrix.build }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: dash-periods-${{ matrix.build }}
+          path: out
