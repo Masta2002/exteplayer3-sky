@@ -2344,7 +2344,7 @@ int main(int argc, char* argv[])
     E2iSendMsg("{\"EPLAYER3_EXTENDED\":{\"version\":%d"
                ",\"start\":1"
                ",\"xcode\":%d"
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
                /* winds on keyframes with f<speed> and b<speed> */
                ",\"trick\":1"
 #endif
