@@ -187,11 +187,12 @@ static int32_t restart_audio_resampling = 0;
 static int64_t g_seek_target_seconds = 0;
 static bool g_do_seek_target_seconds = false;
 
-#ifdef HAVE_DREAMNEXTGEN
-/* After a seek audio starts with the first video keyframe: the kernel syncs
- * the audio to the clock the video sets, audio from before the keyframe stays
- * late by up to a GOP. Packets before the keyframe, and the count to give up
- * on streams that mark no keyframes. */
+#ifdef HAVE_KEYFRAME_TRICK
+/* DreamNextGen: after a seek audio starts with the first video keyframe: the
+ * kernel syncs the audio to the clock the video sets, audio from before the
+ * keyframe stays late by up to a GOP. Packets before the keyframe, and the
+ * count to give up on streams that mark no keyframes. Other outputs wait for
+ * the keyframe only after the seeks of the trick play. */
 static bool seekWaitVideoKey = false;
 static int64_t seekVideoKeyPts = INVALID_PTS_VALUE;
 static int32_t seekVideoSkipped = 0;
@@ -210,6 +211,66 @@ static int64_t trickKeyPts = INVALID_PTS_VALUE;     /* stream PTS of the last ke
 static int64_t trickDueNs = 0;              /* the last keyframe is on screen then */
 static int64_t trickStartNs = 0;
 static int32_t trickMiss = 0;               /* seeks that found no keyframe beyond the last one */
+static int64_t trickReadOnPts = INVALID_PTS_VALUE;  /* forwards: keyframes before it are read over */
+static int64_t trickKeyPos = -1;            /* byte position of the last keyframe */
+static bool trickUseBytes = false;          /* MPEG-TS/PS: steps by bytes, see the seek */
+/* Packets are taken only after a seek of the trick play: the one the play
+ * thread had read before the start (up to the read-ahead of the decoder
+ * buffers, a minute and more) is not a keyframe of the trick play. */
+static bool trickSought = false;
+/* A trick command waits for the container lock: the play thread, which
+ * drops packet after packet while it winds, leaves it a gap. */
+static int trickCmdWaiting = 0;
+/* The keyframes written while winding, output PTS and stream PTS: the
+ * position is the one on screen, not where the decoder clock runs on to
+ * (a Vu+ decoder clock runs on after the last picture). */
+#define TRICK_SHOWN_MAX 64
+static pthread_mutex_t trickShownMutex = PTHREAD_MUTEX_INITIALIZER;
+static int64_t trickShownOut[TRICK_SHOWN_MAX];
+static int64_t trickShownKey[TRICK_SHOWN_MAX];
+static int trickShownCount = 0;             /* entries, up to TRICK_SHOWN_MAX */
+static int trickShownNext = 0;              /* the next one written */
+static int64_t trickShownFirst = INVALID_PTS_VALUE; /* stream PTS before the first one */
+
+static void trick_shown_reset(int64_t anchor)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownCount = trickShownNext = 0;
+    trickShownFirst = anchor;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+static void trick_shown_add(int64_t out, int64_t key)
+{
+    pthread_mutex_lock(&trickShownMutex);
+    trickShownOut[trickShownNext] = out;
+    trickShownKey[trickShownNext] = key;
+    trickShownNext = (trickShownNext + 1) % TRICK_SHOWN_MAX;
+    if (trickShownCount < TRICK_SHOWN_MAX)
+        trickShownCount++;
+    pthread_mutex_unlock(&trickShownMutex);
+}
+
+/* The stream PTS of the keyframe on screen at the output PTS screen: the
+ * last one written whose output PTS is not after it. */
+static int64_t trick_shown_key(int64_t screen)
+{
+    int64_t key;
+    int i;
+    pthread_mutex_lock(&trickShownMutex);
+    key = trickShownFirst;
+    for (i = 0; i < trickShownCount; i++)
+    {
+        int idx = (trickShownNext - trickShownCount + i + TRICK_SHOWN_MAX) % TRICK_SHOWN_MAX;
+        if (i == 0 && trickShownCount == TRICK_SHOWN_MAX)
+            key = trickShownKey[idx];   /* older ones are gone */
+        if (pts_clock_difference(screen, trickShownOut[idx]) < 0)
+            break;
+        key = trickShownKey[idx];
+    }
+    pthread_mutex_unlock(&trickShownMutex);
+    return key;
+}
 #endif
 static bool g_zero_seek = false;
 /* absolute seek on the first keyframe at or after the target (ga) */
@@ -4104,6 +4165,12 @@ static void FFMPEGThread(Context_t *context)
             }
         }
 
+#ifdef HAVE_KEYFRAME_TRICK
+        /* the read lock is taken again at once while packets are dropped:
+         * a trick command waiting for the write lock gets it now */
+        if (__atomic_load_n(&trickCmdWaiting, __ATOMIC_SEQ_CST))
+            usleep(2000);
+#endif
         getMutex(__FILE__, __FUNCTION__,__LINE__);
 
         /* The stamp of what is read in this round, taken before the test of
@@ -4253,8 +4320,13 @@ static void FFMPEGThread(Context_t *context)
             currentAudioPts = -1;
             latestPts = 0;
             latest_pts_publish();
+#ifdef HAVE_KEYFRAME_TRICK
 #ifdef HAVE_DREAMNEXTGEN
             seekWaitVideoKey = true;
+#else
+            /* a trick step may have been waiting */
+            seekWaitVideoKey = false;
+#endif
             seekVideoKeyPts = INVALID_PTS_VALUE;
             seekVideoSkipped = 0;
 #endif
@@ -4287,7 +4359,7 @@ static void FFMPEGThread(Context_t *context)
 #endif
         }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
         if (trickSpeed && trickStep && avContextTab[0])
         {
             struct timespec ts;
@@ -4301,16 +4373,55 @@ static void FFMPEGThread(Context_t *context)
             int64_t key = av_rescale(trickKeyPts, AV_TIME_BASE, 90000);
             /* a GOP longer than the step lands on the same keyframe: the step
              * doubles until the next one is in reach */
-            int64_t target = key + av_rescale((int64_t)trickSpeed * TRICK_STEP_90K * (1LL << trickMiss), AV_TIME_BASE, 90000);
+            int64_t step90 = (int64_t)trickSpeed * TRICK_STEP_90K * (1LL << trickMiss);
+            int64_t target = key + av_rescale(step90, AV_TIME_BASE, 90000);
+            /* forwards a seek can land far short of the target (the binary
+             * search of MPEG-TS with its cached index): keyframes before
+             * half the step are read over */
+            trickReadOnPts = trickSpeed > 0 ? trickKeyPts + step90 / 2 : INVALID_PTS_VALUE;
             if (avContextTab[0]->start_time != AV_NOPTS_VALUE)
             {
                 key += avContextTab[0]->start_time;
                 target += avContextTab[0]->start_time;
             }
-            /* the next keyframe in the direction, not the last one again */
-            int ret = trickSpeed > 0 ?
-                avformat_seek_file(avContextTab[0], -1, key + 1, target, INT64_MAX, 0) :
-                avformat_seek_file(avContextTab[0], -1, INT64_MIN, target, key - 1, 0);
+            AVFormatContext *in = avContextTab[0];
+            /* MPEG-TS and PS find a time by a binary search over their
+             * timestamps; backwards it can land after the target, even
+             * after the last keyframe. After a seek that found no keyframe
+             * in the direction they go by the bytes of the step at the
+             * mean rate, and so when a time seek fails. */
+            int bytesOk = in->pb && !(in->iformat->flags & AVFMT_NO_BYTE_SEEK) && in->iformat->name &&
+                          (!strcmp(in->iformat->name, "mpegts") || !strcmp(in->iformat->name, "mpeg"));
+            int ret = -1;
+            if (!trickUseBytes || !bytesOk)
+            {
+                /* the next keyframe in the direction, not the last one again */
+                ret = trickSpeed > 0 ?
+                    avformat_seek_file(in, -1, key + 1, target, INT64_MAX, 0) :
+                    avformat_seek_file(in, -1, INT64_MIN, target, key - 1, 0);
+                ffmpeg_printf(10, "trick: seek from %"PRId64" to %"PRId64" us: %d\n", key, target, ret);
+            }
+            if (ret < 0 && bytesOk)
+            {
+                int64_t size = avio_size(in->pb);
+                int64_t rate = in->bit_rate > 0 ? in->bit_rate / 8 :
+                               (size > 0 && in->duration > 0 ? av_rescale(size, AV_TIME_BASE, in->duration) : 0);
+                if (rate > 0)
+                {
+                    /* from the last keyframe, at the start from the position
+                     * on screen at the mean rate */
+                    int64_t from = trickKeyPos >= 0 ? trickKeyPos : av_rescale(trickKeyPts, rate, 90000);
+                    int64_t pos = from + av_rescale(step90, rate, 90000);
+                    if (pos < 0 && from > 0)
+                        pos = 0;
+                    ret = -1;
+                    if (pos >= 0 && (size <= 0 || pos < size))
+                    {
+                        ret = avformat_seek_file(in, -1, INT64_MIN, pos, INT64_MAX, AVSEEK_FLAG_BYTE);
+                        ffmpeg_printf(10, "trick: seek from byte %"PRId64" to %"PRId64": %d\n", from, pos, ret);
+                    }
+                }
+            }
             if (ret < 0)
             {
                 /* the end or the start: the last picture stays */
@@ -4320,7 +4431,12 @@ static void FFMPEGThread(Context_t *context)
                 releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                 continue;
             }
+            /* as after any seek: the clock would take the jump for a
+             * discontinuity of the stream (MPEG-TS) and carry the PTS on */
+            pts_clock_reset(&ptsClock, 1);
+            lastVideoDts = lastAudioDts = -1;
             trickStep = false;
+            trickSought = true;
             seekWaitVideoKey = true;
             seekVideoKeyPts = INVALID_PTS_VALUE;
             seekVideoSkipped = 0;
@@ -4370,7 +4486,7 @@ static void FFMPEGThread(Context_t *context)
             {
                 cAVIdx = 0;
             }
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
             /* the keyframes come from the video context */
             if (trickSpeed)
             {
@@ -4467,7 +4583,7 @@ static void FFMPEGThread(Context_t *context)
 
             ffmpeg_printf(200, "packet.size %d - index %d\n", packet.size, pid);
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
             if (trickSpeed && !packet_matches_track(videoTrack, cAVIdx, avContextTab[cAVIdx]->streams[packet.stream_index]))
             {
                 wrapped_packet_unref(&packet);
@@ -4562,7 +4678,7 @@ static void FFMPEGThread(Context_t *context)
                         update_max_injected_pts(latestPts);
                     }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
                     if (seekWaitVideoKey)
                     {
                         if (!(packet.flags & AV_PKT_FLAG_KEY))
@@ -4612,19 +4728,42 @@ static void FFMPEGThread(Context_t *context)
 
                     ffmpeg_printf(200, "VideoTrack index = %d %"PRId64"\n",pid, currentVideoPts);
 
-#ifdef HAVE_DREAMNEXTGEN
-                    if (trickSpeed && pts != INVALID_PTS_VALUE &&
-                        (trickSpeed > 0 ? pts <= trickKeyPts : pts >= trickKeyPts) && trickKeyPts != trickAnchorPts)
+#ifdef HAVE_KEYFRAME_TRICK
+                    if (trickSpeed && !trickSought)
                     {
-                        /* not beyond the last keyframe: the next seek goes further,
-                         * at the start or the end the last picture stays */
+                        /* read before the start or the last step: not from a seek of the trick play */
+                        ffmpeg_printf(20, "trick: packet %"PRId64" from before the seek dropped\n", pts);
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed && pts != INVALID_PTS_VALUE &&
+                        (trickSpeed > 0 ? pts <= trickKeyPts : pts >= trickKeyPts))
+                    {
+                        /* not beyond the last keyframe (at the start: the picture
+                         * on screen): the next seek goes further, by bytes where
+                         * that is possible, at the start or the end the last
+                         * picture stays */
+                        ffmpeg_printf(10, "trick: keyframe %"PRId64" not beyond %"PRId64"\n", pts, trickKeyPts);
                         trickStep = true;
+                        trickUseBytes = true;
                         if (++trickMiss > 8)
                         {
                             ffmpeg_printf(10, "trick: no keyframe beyond %"PRId64"\n", trickKeyPts);
                             trickDueNs = INT64_MAX;
                             E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
                         }
+                        wrapped_packet_unref(&packet);
+                        releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                        continue;
+                    }
+                    if (trickSpeed > 0 && pts != INVALID_PTS_VALUE && trickReadOnPts != INVALID_PTS_VALUE &&
+                        pts < trickReadOnPts)
+                    {
+                        /* short of the target: on to the next keyframe */
+                        ffmpeg_printf(20, "trick: keyframe %"PRId64" read over\n", pts);
+                        seekWaitVideoKey = true;
+                        seekVideoSkipped = 0;
                         wrapped_packet_unref(&packet);
                         releaseMutex(__FILE__, __FUNCTION__,__LINE__);
                         continue;
@@ -4643,9 +4782,12 @@ static void FFMPEGThread(Context_t *context)
                         {
                             trickKeyPts = pts;
                         }
+                        trickKeyPos = packet.pos;
                         trickOutPts = pts = dts = (trickBasePts + dist) & 0x1FFFFFFFFLL;
                         trickDueNs = trickStartNs + av_rescale(dist, 1000000000LL, 90000);
+                        trick_shown_add(trickOutPts, trickKeyPts);
                         trickStep = true;
+                        trickSought = false;
                         ffmpeg_printf(10, "trick: keyframe %"PRId64" as %"PRId64"\n", trickKeyPts, pts);
                     }
 #endif
@@ -5383,6 +5525,24 @@ static void FFMPEGThread(Context_t *context)
                 }
                 */
             }
+
+#ifdef HAVE_KEYFRAME_TRICK
+            if (trickSpeed && ffmpegStatus < 0 && ffmpegStatus != AVERROR_EXIT && !PlaybackDieNow(0))
+            {
+                /* the end of the input while winding: the last picture
+                 * stays, as when no keyframe is beyond it; c plays on */
+                if (trickDueNs != INT64_MAX)
+                {
+                    ffmpeg_printf(10, "trick: end of the input after %"PRId64"\n", trickKeyPts);
+                    trickDueNs = INT64_MAX;
+                    E2iSendMsg("{\"PLAYBACK_TRICK_END\":{\"dir\":%d}}\n", trickSpeed > 0 ? 1 : -1);
+                }
+                trickStep = true;
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                usleep(10000);
+                continue;
+            }
+#endif
 
             if(!is_finish_timeout() && !context->playback->isTSLiveMode)
             {
@@ -7738,7 +7898,7 @@ static int32_t container_ffmpeg_seek_bytes(off_t pos)
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
 /* Start, change or end the trick play: *arg is the speed, 0 ends it and
  * returns the stream PTS of the last keyframe to go on from. */
 static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
@@ -7759,14 +7919,29 @@ static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
             ffmpeg_err("trick: no video track it can wind\n");
             return cERR_CONTAINER_FFMPEG_ERR;
         }
+        /* a live input has no keyframes ahead or behind to seek to */
+        if (!trickSpeed && (context->playback->isTSLiveMode || !avContextTab[0] ||
+                            avContextTab[0]->duration == AV_NOPTS_VALUE || avContextTab[0]->duration <= 0))
+        {
+            ffmpeg_err("trick: an input without a length is not wound\n");
+            return cERR_CONTAINER_FFMPEG_ERR;
+        }
         if (!trickSpeed && (context->output->Command(context, OUTPUT_PTS, &screen) < 0 || !screen))
         {
             ffmpeg_err("trick: no picture on screen yet\n");
             return cERR_CONTAINER_FFMPEG_ERR;
         }
     }
+    else if (trickSpeed)
+    {
+        /* the end: the keyframe on screen, which can be a step behind the
+         * last one read */
+        context->output->Command(context, OUTPUT_PTS, &screen);
+    }
 
+    __atomic_add_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
     getMutex_wr(__FILE__, __FUNCTION__,__LINE__);
+    __atomic_sub_fetch(&trickCmdWaiting, 1, __ATOMIC_SEQ_CST);
     clock_gettime(CLOCK_MONOTONIC, &ts);
     if (speed)
     {
@@ -7779,6 +7954,9 @@ static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
         else
         {
             trickAnchorPts = trickKeyPts = trickBasePts = trickOutPts = (int64_t)(screen & 0x1FFFFFFFFULL);
+            trickKeyPos = -1;
+            trickUseBytes = false;
+            trick_shown_reset(trickAnchorPts);
             /* what is queued plays in real time */
             context->output->Command(context, OUTPUT_CLEAR, NULL);
         }
@@ -7787,35 +7965,32 @@ static int32_t container_ffmpeg_trick(Context_t *context, int64_t *arg)
         trickDueNs = 0;
         trickMiss = 0;
         trickStep = true;
+        trickSought = false;
     }
     else
     {
-        *arg = trickSpeed ? trickKeyPts : INVALID_PTS_VALUE;
+        *arg = trickSpeed ? trick_shown_key((int64_t)(screen & 0x1FFFFFFFFULL)) : INVALID_PTS_VALUE;
         trickSpeed = 0;
         trickStep = false;
+        trickSought = false;
     }
     releaseMutex(__FILE__, __FUNCTION__,__LINE__);
-    ffmpeg_printf(10, "trick: speed %d from %"PRId64"\n", speed, trickAnchorPts);
+    ffmpeg_printf(10, "trick: speed %d from %"PRId64" (screen %llu)\n", speed,
+                  speed ? trickAnchorPts : *arg, screen);
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 
-/* The stream PTS of a picture of the trick play. */
+/* The stream PTS of the picture of the trick play on screen: the keyframe
+ * written last before the output PTS *pts, the last one written once the
+ * winding stands (the end or the start). */
 static int32_t container_ffmpeg_trick_pts(int64_t *pts)
 {
-    int32_t speed = trickSpeed;
-
-    if (!speed)
+    if (!trickSpeed)
     {
         return cERR_CONTAINER_FFMPEG_ERR;
     }
-    int64_t dist = (*pts - trickBasePts) & 0x1FFFFFFFFLL;
-    /* a picture from before the last change of the speed */
-    if (dist >= (1LL << 32))
-    {
-        dist = 0;
-    }
-    int64_t pts_stream = trickAnchorPts + dist * speed;
-    *pts = pts_stream < 0 ? 0 : pts_stream & 0x1FFFFFFFFLL;
+    int64_t key = trick_shown_key(*pts & 0x1FFFFFFFFLL);
+    *pts = key < 0 ? 0 : key;
     return cERR_CONTAINER_FFMPEG_NO_ERROR;
 }
 #endif
@@ -8380,7 +8555,7 @@ static int32_t Command(void  *_context, ContainerCmd_t command, void *argument)
         *((int32_t*)argument) = size;
         break;
     }
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
     case CONTAINER_TRICK:
     {
         ret = container_ffmpeg_trick(context, (int64_t *)argument);

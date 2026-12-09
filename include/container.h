@@ -4,6 +4,13 @@
 #include <stdio.h>
 #include <stdint.h>
 
+/* Trick play of its own: the player winds on keyframes (f<speed>,
+ * b<speed>), the decoder plays them at its normal pace. Every output but
+ * the sh4 one. */
+#if defined(HAVE_DREAMNEXTGEN) || !defined(__sh__)
+#define HAVE_KEYFRAME_TRICK 1
+#endif
+
 /* A chapter of the main input (c_l), times in ms from the start of the input */
 typedef struct ContainerChapter_s {
     int64_t start_ms;
@@ -36,7 +43,7 @@ CONTAINER_STOP_BUFFER,
 CONTAINER_UPDATE_DURATION,
 CONTAINER_SEEK_ABS_MS,
 CONTAINER_SEEK_ABS_MS_AFTER,
-#ifdef HAVE_DREAMNEXTGEN
+#ifdef HAVE_KEYFRAME_TRICK
 CONTAINER_TRICK,
 CONTAINER_TRICK_PTS,
 #endif
