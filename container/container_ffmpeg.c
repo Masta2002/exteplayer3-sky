@@ -475,6 +475,7 @@ static void releaseSeekMutex()
 }
 
 #include "output_pacing.c"
+#include "lead_limit.c"
 #include "live_preroll.c"
 
 /* used by the read thread only */
@@ -531,6 +532,10 @@ static int32_t Write(Write_FN WriteFun, void *context, void *privateData, int64_
         else if (ctx->output->audio && WriteFun == ctx->output->audio->Write)
             OutputPacingWait(ctx, PACING_STREAM_AUDIO, pts);
     }
+    if (ctx->output->video && WriteFun == ctx->output->video->Write)
+        LeadLimitWait(ctx, 0, pts);
+    else if (ctx->output->audio && WriteFun == ctx->output->audio->Write)
+        LeadLimitWait(ctx, 1, pts);
     /* A seek may have come since the packet was read: its clear is done or
      * follows, the packet of the old position must not go out after it.
      * Checked right before the write, after the pacing wait. */
