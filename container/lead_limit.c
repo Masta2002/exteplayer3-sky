@@ -48,11 +48,16 @@ void container_ffmpeg_get_lead_held(uint32_t total[2])
     total[1] = g_lead_held_ms[1];
 }
 
+/* weak: the unit tests link the container without an output */
+extern void LinuxDvbDiag(LinuxDvbDiag_t *diag) __attribute__((weak));
+
 /* the clock of the decoder of the stream, -1 none (not running yet) */
 static int64_t LeadClock(int32_t audio)
 {
     LinuxDvbDiag_t diag;
 
+    if (!LinuxDvbDiag)
+        return -1;
     LinuxDvbDiag(&diag);
     return audio ? diag.audioPts : diag.videoPts;
 }
