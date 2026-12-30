@@ -52,7 +52,7 @@ SOURCES=$(echo main/*.c tools/*.c container/container.c container/container_ffmp
     manager/*.c playback/*.c \
     output/output.c output/output_subtitle.c output/graphic_subtitle.c output/linuxdvb_buffering.c \
     output/writer/common/*.c external/ffmpeg/src/*.c external/flv2mpeg4/src/*.c external/plugins/src/*.c \
-    output/linuxdvb_mipsel.c output/writer/mipsel/*.c)
+    output/linuxdvb_mipsel.c $(ls output/bcm_ao.c 2> /dev/null) output/writer/mipsel/*.c)
 echo "$SOURCES" | tr ' ' '\n' > $OUT/sources.txt
 gcc $ARCHFLAGS -Os -pipe -O2 -Wl,-O1 $HASHSTYLE -Wl,--as-needed -Wl,--disable-new-dtags \
     -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -D_LARGEFILE_SOURCE -DHAVE_FLV2MPEG4_CONVERTER \
