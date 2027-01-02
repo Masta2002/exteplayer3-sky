@@ -1,0 +1,76 @@
+name: HLS on demand
+on:
+  push:
+    branches: [ci/hls-on-demand]
+permissions:
+  contents: read
+concurrency:
+  group: hlsod
+  cancel-in-progress: true
+env:
+  FFMPEG_REPO: Masta2002/FFmpeg
+  FFMPEG_BRANCH: ci/hls-move
+  FFMPEG_CONFIGURE: --disable-autodetect --disable-doc --disable-ffplay --disable-debug --enable-libxml2 --enable-zlib --enable-openssl --enable-gpl --enable-version3 --enable-libx264 --enable-libx265
+  FFMPEG_EXTRA_LIBS: -lxml2 -lz -lssl -lcrypto -lx264 -lx265 -lstdc++ -lnuma
+  FFMPEG_TEST_PROGRAMS: libavformat/tests/hls_http libavformat/tests/dash_http libavformat/tests/hls_selection libavformat/tests/dash_live libavformat/tests/mpegts_probe
+  FFMPEG_SOURCE: /home/runner/ffmpeg-9/src
+  FFMPEG_BUILD: /home/runner/ffmpeg-9/build
+  PACKAGES: build-essential pkg-config nasm libxml2-dev zlib1g-dev libssl-dev libx264-dev libx265-dev libnuma-dev
+jobs:
+  ffmpeg:
+    runs-on: ubuntu-24.04
+    outputs:
+      key: ${{ steps.s.outputs.key }}
+    steps:
+    - id: s
+      run: |
+        sha=$(git ls-remote "https://github.com/$FFMPEG_REPO" "refs/heads/$FFMPEG_BRANCH" | cut -f1)
+        echo "sha=$sha" >> "$GITHUB_OUTPUT"; echo "key=ffho-$sha-1" >> "$GITHUB_OUTPUT"
+    - id: cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with: { path: /home/runner/ffmpeg-9, key: "${{ steps.s.outputs.key }}" }
+    - if: steps.cache.outputs.cache-hit != 'true'
+      run: |
+        sudo apt-get update -q; sudo apt-get install -y -q $PACKAGES
+        mkdir -p "$FFMPEG_SOURCE" "$FFMPEG_BUILD"
+        curl -sSL --retry 5 "https://github.com/$FFMPEG_REPO/archive/${{ steps.s.outputs.sha }}.tar.gz" | tar -xz --strip-components=1 -C "$FFMPEG_SOURCE"
+        cd "$FFMPEG_BUILD"; "$FFMPEG_SOURCE/configure" $FFMPEG_CONFIGURE
+        make -j$(nproc); make -j$(nproc) $FFMPEG_TEST_PROGRAMS
+  tests:
+    needs: ffmpeg
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        tests: [ffmpeg, hls_switch-timing, integration]
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+    - run: sudo apt-get update -q; sudo apt-get install -y -q $PACKAGES
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with: { path: /home/runner/ffmpeg-9, key: "${{ needs.ffmpeg.outputs.key }}", fail-on-cache-miss: true }
+    - name: Selected tests
+      if: matrix.tests != 'measure' && matrix.tests != 'periods' && matrix.tests != 'ffmpeg'
+      env: { TESTS: "${{ matrix.tests }}", TESTS_RAN: "${{ runner.temp }}/ran.txt" }
+      run: bash .github/tests/run-host-tests.sh . "$RUNNER_TEMP/ht" FFmpeg9; cat "$RUNNER_TEMP/ran.txt"
+    - name: FFmpeg companion tests
+      if: matrix.tests == 'ffmpeg'
+      env: { TESTS: "", TESTS_RAN: "${{ runner.temp }}/ran.txt" }
+      run: bash .github/tests/run-ffmpeg-tests.sh "$RUNNER_TEMP/ffl" FFmpeg9
+    - name: Period transitions
+      if: matrix.tests == 'periods'
+      run: |
+        o=$RUNNER_TEMP/o; mkdir -p $o
+        HOST_VIDEO_OUTPUT=$o/v.pes HOST_AUDIO_OUTPUT=$o/a.pes sh tests/build.sh $o/player
+        python3 tests/integration.py --player $o/player --ffmpeg "$FFMPEG_BUILD/ffmpeg" --dash-periods-only --dash-video-pes $o/v.pes --dash-audio-pes $o/a.pes
+    - name: Measure
+      if: matrix.tests == 'measure'
+      run: |
+        o=$RUNNER_TEMP/o; mkdir -p $o/old
+        curl -sSL https://github.com/skyjet18/exteplayer3/archive/b04125b51de8c78232e68d1073709f492ec14133.tar.gz | tar -xz --strip-components=1 -C $o/old
+        HOST_VIDEO_OUTPUT=$o/vn.pes HOST_AUDIO_OUTPUT=$o/an.pes sh tests/build.sh $o/new
+        (cd $o/old; HOST_VIDEO_OUTPUT=$o/vo.pes HOST_AUDIO_OUTPUT=$o/ao.pes sh tests/build.sh $o/oldp)
+        python3 tests/hls_measure.py "$FFMPEG_BUILD/ffmpeg" alt=$o/oldp=$o/vo.pes neu=$o/new=$o/vn.pes
+    - if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with: { name: "l-${{ strategy.job-index }}", path: "${{ runner.temp }}/ht/logs", if-no-files-found: ignore }
