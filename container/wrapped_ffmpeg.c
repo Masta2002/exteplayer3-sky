@@ -155,15 +155,17 @@ static AVCodecContext *wrapped_avcodec_get_context(uint32_t cAVIdx, AVStream *st
 #if (LIBAVFORMAT_VERSION_MAJOR > 57) || ((LIBAVFORMAT_VERSION_MAJOR == 57) && (LIBAVFORMAT_VERSION_MINOR > 32))
     /* AVStream.id need not be unique (FLV: 0 for every stream), the index is */
     AVCodecContext *avCodecCtx = restore_avcodec_context(cAVIdx, stream->index);
-    if (avCodecCtx && av_dict_get(stream->metadata, "dash_generation", NULL, 0))
+    if (avCodecCtx)
     {
+        int generation = av_dict_get(stream->metadata, "dash_generation", NULL, 0) != NULL;
         CodecCtxStoreItem_t **link = &g_codecCtxStoreListHead;
         while (*link)
         {
             CodecCtxStoreItem_t *item = *link;
             if (item->avCodecCtx == avCodecCtx)
             {
-                if (dash_configuration_equal(item->parameters, stream->codecpar))
+                if ((!generation && !item->parameters) ||
+                    dash_configuration_equal(item->parameters, stream->codecpar))
                     break;
                 *link = item->next;
                 avcodec_free_context(&item->avCodecCtx);
@@ -197,7 +199,8 @@ static AVCodecContext *wrapped_avcodec_get_context(uint32_t cAVIdx, AVStream *st
 #endif
         /* only a stored context is found again, flushed and freed */
         if (store_avcodec_context(avCodecCtx, cAVIdx, stream->index,
-                                 av_dict_get(stream->metadata, "dash_generation", NULL, 0) ?
+                                 av_dict_get(stream->metadata, "dash_generation", NULL, 0) ||
+                                 av_dict_get(stream->metadata, "hls_on_demand", NULL, 0) ?
                                  stream->codecpar : NULL) < 0)
         {
             ffmpeg_err("storing the context for stream %d failed\n", (int)stream->id);

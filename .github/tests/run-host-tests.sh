@@ -207,6 +207,21 @@ else
   fi
 fi
 
+# ---- tests/hls_on_demand.py ----------------------------------------------
+what="HLS: only the audio rendition that is played is opened at the start, others when they are selected"
+if ! have tests/hls_on_demand.py; then
+  skip hls_on_demand "tests/hls_on_demand.py is not in this tree" "$what"
+else
+  selected hls_on_demand && player timing
+  if [[ $timing = yes ]]; then
+    step hls_on_demand 300 "$what" \
+      python3 tests/hls_on_demand.py --player "$OUT/exteplayer3-timing" --ffmpeg "$FF" \
+      --audio-output "$APES"
+  else
+    skip hls_on_demand "the timing player did not build" "$what"
+  fi
+fi
+
 # ---- tests/trick_play.py --------------------------------------------------
 what="trick play of the player: f8/b8 on keyframes only without audio, continue, trick end, refused in live TS mode"
 if ! have tests/trick_play.py; then

@@ -140,6 +140,11 @@ typedef struct {
 #define DASH_UPDATE_WAIT 1
 static DashPlaybackState dashPlayback[IPTV_AV_CONTEXT_MAX_NUM];
 static int dash_configuration_equal(const AVCodecParameters *, const AVCodecParameters *);
+/* HLS: the audio track that was selected before its rendition was opened.
+ * Until its first packet the track has what the master playlist says. The
+ * function is hls_track_opened(), a pointer like tracksUpdatePending. */
+static const AVStream *hlsOpening;
+static int (*hlsTrackOpened)(Context_t *);
 static int dash_change_pending(Context_t *context);
 
 int container_ffmpeg_tracks_generation(void)
@@ -1141,12 +1146,14 @@ static int32_t select_dash_audio(Track_t *tracks, int32_t count, int32_t first)
 }
 
 /* DASH: the demuxer lists the representations from the manifest and opens
- * only those that are selected (dash_open_on_demand). Every one that is
+ * only those that are selected (dash_open_on_demand). HLS: the same for the
+ * audio renditions of the variant (hls_open_on_demand). Every one that is
  * opened costs two requests, one after the other, before the start: with all
  * qualities and languages of a channel that is seconds. An FFmpeg without
  * the option opens all, as with dashOpenAll. Another audio track is opened
  * with the first read after it was selected: its first packet brings the real
- * parameters, dash_update() sets the track and the output up again then. */
+ * parameters, dash_update() or hls_track_opened() sets the track and the
+ * output up again then. */
 static int32_t g_start_audio_track = -1; /* -t: index in the list of tracks */
 static int32_t dashOpenAll;
 static const AVStream *dashStartAudio;
@@ -1156,17 +1163,39 @@ void start_audio_track_set(int32_t index)
     g_start_audio_track = index;
 }
 
-static int dash_not_opened(const AVStream *stream)
+static int stream_not_opened(const AVStream *stream)
 {
-    return av_dict_get(stream->metadata, "dash_on_demand", NULL, 0) != NULL;
+    return av_dict_get(stream->metadata, "dash_on_demand", NULL, 0) != NULL ||
+           av_dict_get(stream->metadata, "hls_on_demand", NULL, 0) != NULL;
 }
 
 static char* Codec2Encoding(int32_t codec_id, int32_t media_type, uint8_t *extradata, int extradata_size, int profile, int32_t *version);
 static int AudioTranscoderTarget(AVStream *stream, const char *encoding);
 static int stream_track_id(const AVFormatContext *av, const AVStream *stream);
+static int is_hls_input(const AVFormatContext *av);
+static int is_description_track(const AVStream *stream);
+
+/* HLS: the first DEFAULT=YES rendition, else the first one, as update_tracks()
+ * takes it; not an audio description. Returns the index in tracks. */
+static int32_t select_hls_audio(const Track_t *tracks, int32_t count)
+{
+    int32_t best = 0, i;
+
+    for (i = 0; i < count; i++)
+    {
+        const AVStream *stream = tracks[i].stream;
+        if (is_description_track(stream))
+            continue;
+        if (stream->disposition & AV_DISPOSITION_DEFAULT)
+            return i;
+        if (is_description_track(tracks[best].stream))
+            best = i;
+    }
+    return best;
+}
 
 /* the audio stream to start with: the track of -t, else the one
- * select_dash_audio() takes, by what the manifest says */
+ * select_dash_audio() or select_hls_audio() takes, by what the manifest says */
 static AVStream *dash_start_audio(AVFormatContext *av)
 {
     Track_t *tracks = calloc(av->nb_streams ? av->nb_streams : 1, sizeof(*tracks));
@@ -1206,7 +1235,8 @@ static AVStream *dash_start_audio(AVFormatContext *av)
     if (count)
     {
         best = g_start_audio_track >= 0 && g_start_audio_track < count ?
-            g_start_audio_track : select_dash_audio(tracks, count, 0);
+            g_start_audio_track : is_hls_input(av) ? select_hls_audio(tracks, count) :
+            select_dash_audio(tracks, count, 0);
         stream = tracks[best].stream;
     }
     free(tracks);
@@ -1214,7 +1244,8 @@ static AVStream *dash_start_audio(AVFormatContext *av)
 }
 
 /* after the open: selects the video and the audio to start with, the only
- * ones that are opened. 0 when the demuxer has opened all. */
+ * ones that are opened (HLS: the video is open already). 0 when the demuxer
+ * has opened all. */
 static int dash_select_start(AVFormatContext *av)
 {
     AVStream *start;
@@ -1222,22 +1253,27 @@ static int dash_select_start(AVFormatContext *av)
     unsigned int i;
 
     dashStartAudio = NULL;
-    for (i = 0; i < av->nb_streams && !dash_not_opened(av->streams[i]); i++)
+    for (i = 0; i < av->nb_streams && !stream_not_opened(av->streams[i]); i++)
         ;
     if (i == av->nb_streams)
         return 0;
-    video = select_dash_video(av);
+    video = is_hls_input(av) ? -1 : select_dash_video(av);
     dashStartAudio = start = dash_start_audio(av);
     for (i = 0; i < av->nb_streams; i++)
     {
         AVStream *st = av->streams[i];
         enum AVMediaType type = get_codecpar(st)->codec_type;
-        if (type == AVMEDIA_TYPE_VIDEO)
+        if (is_hls_input(av))
+        {
+            if (stream_not_opened(st) && st == start)
+                st->discard = AVDISCARD_DEFAULT;
+        }
+        else if (type == AVMEDIA_TYPE_VIDEO)
             st->discard = (int)i == video ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
         else if (type == AVMEDIA_TYPE_AUDIO)
             st->discard = st == start ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
     }
-    ffmpeg_printf(1, "DASH: %u streams listed, opened: video %d, audio %d\n", av->nb_streams,
+    ffmpeg_printf(1, "%s: %u streams listed, opened: video %d, audio %d\n", av->iformat->name, av->nb_streams,
                   video, start ? start->index : -1);
     return 1;
 }
@@ -1246,9 +1282,9 @@ static int dash_select_start(AVFormatContext *av)
  * parameters make the player take another video */
 static int dash_start_failed(AVFormatContext *av)
 {
-    int video = select_dash_video(av);
-    return (video >= 0 && dash_not_opened(av->streams[video])) ||
-           (dashStartAudio && dash_not_opened(dashStartAudio));
+    int video = is_hls_input(av) ? -1 : select_dash_video(av);
+    return (video >= 0 && stream_not_opened(av->streams[video])) ||
+           (dashStartAudio && stream_not_opened(dashStartAudio));
 }
 
 static int subtitle_is_forced(AVStream *stream)
@@ -5690,6 +5726,24 @@ static void FFMPEGThread(Context_t *context)
                 currentVideoPts = -1;
             }
         }
+        if (hlsOpening && !isWaitingForFinish && ffmpegStatus == 0 && cAVIdx == 0 &&
+            avContextTab[0]->streams[packet.stream_index] == hlsOpening)
+        {
+            int ret = hlsTrackOpened(context);
+            if (ret < 0)
+            {
+                wrapped_packet_unref(&packet);
+                releaseMutex(__FILE__, __FUNCTION__,__LINE__);
+                continue;
+            }
+            if (ret)
+            {
+                restart_audio_resampling = 1;
+                AudioTranscoderClose(&audioTranscoder);
+                currentAudioPts = -1;
+                aac_pts_dejitter_reset(&aacPtsDejitter);
+            }
+        }
         if (!isWaitingForFinish && ffmpegStatus == 0 &&
             drm_key_check_packet(context, cAVIdx, &packet))
         {
@@ -7751,7 +7805,11 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
     /* the PCM export needs the decoder of every track at the start */
     int dash_on_demand = 0;
     if (AVIdx == 0 && !dashOpenAll && !pcm_audio_export_enabled && g_sel_program_id <= 0)
+    {
         av_dict_set(&avio_opts, "dash_open_on_demand", "1", 0);
+        if (hls_preselect)
+            av_dict_set(&avio_opts, "hls_open_on_demand", "1", 0);
+    }
     drm_key_prepare(avContextTab[AVIdx], &avio_opts);
     /* http only (limit 0 otherwise). With reconnect=1 one read of a server
      * that went silent is retried by http.c for more than three minutes,
@@ -7819,7 +7877,7 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         context->playback->isDash = avContextTab[0]->iformat &&
             !strcmp(avContextTab[0]->iformat->name, "dash");
         dashStartAudio = NULL;
-        if (context->playback->isDash)
+        if (context->playback->isDash || is_hls_input(avContextTab[0]))
             dash_on_demand = dash_select_start(avContextTab[0]);
     }
 
@@ -7841,6 +7899,13 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
         int dash = avContextTab[AVIdx]->iformat &&
             !strcmp(avContextTab[AVIdx]->iformat->name, "dash");
         wrapped_set_max_analyze_duration(avContextTab[AVIdx], dash ? AV_TIME_BASE : 1);
+    }
+    else if (dash_on_demand && is_hls_input(avContextTab[AVIdx]))
+    {
+        /* The renditions that are only listed never get a packet, so the
+         * analysis always runs into its limit. The default is longer than
+         * what a live window has ahead: the start waited for new segments. */
+        wrapped_set_max_analyze_duration(avContextTab[AVIdx], AV_TIME_BASE);
     }
 
     ffmpeg_printf(20, "find_streaminfo\n");
@@ -7876,12 +7941,12 @@ int32_t container_ffmpeg_init_av_context(Context_t *context, char *filename, uin
 
     /* The demuxer took hls_quality_mode and the one variant it opened has no
      * picture here: open the input once more with all variants. The same for
-     * DASH when a representation selected from the manifest cannot be read. */
+     * DASH and HLS when a stream selected from the manifest cannot be read. */
     int dash_all = dash_on_demand && !PlaybackDieNow(0) && dash_start_failed(avContextTab[AVIdx]);
     if (dash_all || (hls_preselect && hls_preselection_without_writer(avContextTab[AVIdx])))
     {
         if (dash_all)
-            ffmpeg_err("DASH: a selected stream could not be read, opening all\n");
+            ffmpeg_err("a selected stream could not be read, opening all\n");
         else
             ffmpeg_printf(1, "no writer for the video of the preselected variant, opening all variants\n");
         dashStartAudio = NULL;
@@ -8291,6 +8356,7 @@ int32_t container_ffmpeg_init(Context_t *context, PlayFiles_t *playFilesNames)
 static int32_t update_tracks(Context_t *context, char *filename, int32_t initial, int32_t wait);
 static int32_t dash_update(Context_t *context, uint32_t avIdx, int initial, int *changes,
                            AudioTranscoder_t *transcoder);
+static int hls_track_opened(Context_t *context);
 
 int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32_t initial)
 {
@@ -8300,6 +8366,8 @@ int32_t container_ffmpeg_update_tracks(Context_t *context, char *filename, int32
         lateAudioUpdate = !ret && avContextTab[0] && is_hls_input(avContextTab[0]) &&
                           !context->playback->isAudio ? update_tracks : NULL;
         dashTracksUpdate = !ret ? dash_update : NULL;
+        hlsOpening = NULL;
+        hlsTrackOpened = hls_track_opened;
         if (!ret && avContextTab[0] && avContextTab[0]->iformat &&
             !strcmp(avContextTab[0]->iformat->name, "dash"))
         {
@@ -9478,6 +9546,35 @@ static int dash_winding(void)
 #endif
 }
 
+/* The first packet of the rendition of hlsOpening has been read, its stream
+ * has the real parameters: the track and the audio output are set up again.
+ * 1 when that is done, 0 when the track is not the current one any more, -1
+ * when a seek is in the way or the output has failed. The caller holds the
+ * lock. */
+static int hls_track_opened(Context_t *context)
+{
+    const AVStream *stream = hlsOpening;
+    Track_t *audio = NULL;
+
+    if (context->playback->isSeeking)
+        return -1;
+    hlsOpening = NULL;
+    if (update_tracks(context, context->playback->uri, 0, -1) < 0)
+        return -1;
+    context->manager->audio->Command(context, MANAGER_GET_TRACK, &audio);
+    if (!audio || audio->stream != stream)
+        return 0;
+    audio_live_reset();
+    if (dash_output_change(context, context->output->audio, "audio", 1) < 0)
+    {
+        ffmpeg_err("audio track %d: the output could not be set up\n", audio->Id);
+        return -1;
+    }
+    __atomic_add_fetch(&tracksGeneration, 1, __ATOMIC_RELEASE);
+    E2iSendMsg("{\"tracks_changed\":{\"generation\":%d}}\n", container_ffmpeg_tracks_generation());
+    return 1;
+}
+
 static int32_t dash_update(Context_t *context, uint32_t avIdx, int initial, int *changes,
                            AudioTranscoder_t *transcoder)
 {
@@ -9787,6 +9884,7 @@ static int32_t container_ffmpeg_stop(Context_t *context)
     dashAudioPreferredIndex = -1;
     __atomic_store_n(&dashAudioPreferencePending, -1, __ATOMIC_RELEASE);
     dashTracksUpdate = NULL;
+    hlsOpening = NULL;
 
     for(i=0; i<IPTV_AV_CONTEXT_MAX_NUM; i+=1)
     {
@@ -10240,6 +10338,8 @@ static int32_t container_ffmpeg_switch_audio(Context_t *context, int32_t *arg)
                 // do not discard any stream from second context
                 if (Tracks[i].AVIdx == 0) {
                     ((AVStream*)Tracks[i].stream)->discard = Tracks[i].Id == *arg ? AVDISCARD_DEFAULT : AVDISCARD_ALL;
+                    if (Tracks[i].Id == *arg && !context->playback->isDash)
+                        hlsOpening = stream_not_opened(Tracks[i].stream) ? Tracks[i].stream : NULL;
                 }
             }
         }
